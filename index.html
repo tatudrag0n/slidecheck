@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SlideCheck — スライド可読性チェッカー</title>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<style>
+  :root{--ink:#14161c;--sub:#5b6070;--line:#d9dce6;--purple:#6d28d9;--red:#d92d20;--yellow:#b54708;--green:#067647;--bg:#fff;--panel:#f7f7fa}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);background:var(--bg)}
+  header{border-bottom:3px solid var(--ink);padding:28px 20px 18px;max-width:980px;margin:0 auto}
+  h1{margin:0;font-size:34px;letter-spacing:-.02em}
+  h1 span{color:var(--purple)}
+  .lead{color:var(--sub);margin:8px 0 0;font-size:15px;line-height:1.7}
+  main{max-width:980px;margin:0 auto;padding:20px}
+  #drop{border:2px dashed var(--purple);padding:38px 20px;text-align:center;cursor:pointer;transition:background .15s,transform .15s}
+  #drop.over{background:#f1eafd;transform:scale(1.01)}
+  #drop b{font-size:18px}
+  #drop p{color:var(--sub);margin:6px 0 0;font-size:13px}
+  .row{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:16px 0}
+  button{border:2px solid var(--ink);background:var(--ink);color:#fff;padding:9px 16px;font-size:14px;cursor:pointer}
+  button.ghost{background:#fff;color:var(--ink)}
+  label{font-size:13px;color:var(--sub)}
+  input[type=range]{accent-color:var(--purple)}
+  #summary{display:none;border:2px solid var(--ink);padding:16px;margin:18px 0}
+  #summary .score{font-size:40px;font-weight:800;line-height:1}
+  .counts{display:flex;gap:18px;flex-wrap:wrap;margin-top:10px;font-size:14px}
+  .dot{display:inline-block;width:11px;height:11px;margin-right:6px;vertical-align:-1px}
+  .r{background:var(--red)}.y{background:#f79009}.g{background:#12b76a}
+  .card{border:1px solid var(--line);border-left:6px solid var(--line);padding:14px 16px;margin:10px 0;cursor:pointer;background:#fff}
+  .card.red{border-left-color:var(--red)}.card.yellow{border-left-color:#f79009}.card.green{border-left-color:#12b76a}
+  .card h3{margin:0 0 6px;font-size:16px;display:flex;justify-content:space-between;gap:12px}
+  .meta{color:var(--sub);font-size:13px;line-height:1.8}
+  .fixes{display:none;margin-top:10px;border-top:1px solid var(--line);padding-top:10px;font-size:14px;line-height:1.9}
+  .card.open .fixes{display:block}
+  .bar{height:8px;background:var(--panel);margin-top:8px;position:relative}
+  .bar i{position:absolute;left:0;top:0;bottom:0;background:var(--purple)}
+  footer{max-width:980px;margin:0 auto;padding:8px 20px 36px;color:var(--sub);font-size:12px;line-height:1.8}
+  #err{color:var(--red);font-size:14px;min-height:20px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Slide<span>Check</span></h1>
+  <p class="lead">pptxを落とすだけ。スライドごとに最小フォント、文字量、画像化された表やグラフの気配を信号色で出す。解析は全部ブラウザの中で終わる。ファイルはどこにも送らない。</p>
+</header>
+<main>
+  <div id="drop" tabindex="0">
+    <b>.pptx をここにドロップ</b>
+    <p>クリックして選んでもいい。PowerPoint形式だけ対応</p>
+  </div>
+  <input type="file" id="file" accept=".pptx" hidden>
+  <div class="row">
+    <button class="ghost" id="demo">デモデータで見る</button>
+    <label>読める下限 <b id="thVal">18</b>pt
+      <input type="range" id="th" min="10" max="28" value="18">
+    </label>
+    <span id="err"></span>
+  </div>
+  <section id="summary"></section>
+  <section id="list"></section>
+</main>
+<footer>
+  判定は目安。フォントサイズがXMLに書かれていない文字はレイアウト継承として数えていない。画像化されたグラフや表は「画像の枚数」からの推定で、写真と区別はしていない。文字あふれは代替フォントで幅が増えた場合の推定値。
+</footer>
+<script>
+"use strict";
+/* ---- pure core (node-testable) ---- */
+function slideStats(xml){
+  const texts=[...xml.matchAll(/<a:t>([^<]*)<\/a:t>/g)].map(m=>m[1]);
+  const chars=texts.join("").length;
+  const sizes=[...xml.matchAll(/\bsz="(\d+)"/g)].map(m=>Number(m[1])/100);
+  const pics=(xml.match(/<p:pic>/g)||[]).length;
+  const tables=(xml.match(/<a:tbl>/g)||[]).length;
+  const charts=(xml.match(/<c:chart[\s>]/g)||[]).length;
+  const paras=[...xml.matchAll(/<a:p>([\s\S]*?)<\/a:p>/g)].map(m=>
+    [...m[1].matchAll(/<a:t>([^<]*)<\/a:t>/g)].map(t=>t[1]).join("").length);
+  const sorted=[...sizes].sort((a,b)=>a-b);
+  const sizedRuns=[...xml.matchAll(/<a:r>([\s\S]*?)<\/a:r>/g)].map(m=>{
+    const sz=m[1].match(/\bsz="(\d+)"/), t=m[1].match(/<a:t>([^<]*)<\/a:t>/);
+    return sz&&t?{pt:Number(sz[1])/100,chars:t[1].length}:null;
+  }).filter(Boolean);
+  return {
+    chars, runs:texts.length, pics, tables, charts, sizedRuns,
+    minPt: sizes.length?Math.min(...sizes):null,
+    medianPt: sizes.length?sorted[Math.floor(sorted.length/2)]:null,
+    longestPara: paras.length?Math.max(...paras):0,
+    title: texts[0]?texts[0].slice(0,60):""
+  };
+}
+function rate(s, th){
+  const fixes=[]; let level=0; // 0 green 1 yellow 2 red
+  // 最小値は出典・ページ番号で決まるので使わない。本文の何割が下限未満かで見る
+  const sized=(s.sizedRuns||[]).reduce((a,r)=>a+r.chars,0);
+  const below=sized?(s.sizedRuns.filter(r=>r.pt<th).reduce((a,r)=>a+r.chars,0)/sized):0;
+  s.belowShare=Math.round(below*100);
+  if(below>0.55){level=2;fixes.push("本文の"+s.belowShare+"%が"+th+"pt未満。投影では半分以上が読めない計算");}
+  else if(below>0.25){level=Math.max(level,1);fixes.push("本文の"+s.belowShare+"%が"+th+"pt未満。出典や脚注を除いても多いなら本文を上げる");}
+  if(s.minPt!==null && s.minPt < th-6 && below<=0.25){fixes.push("最小は"+s.minPt+"ptだが量は少ない。出典・脚注なら許容範囲");}
+  if(s.chars>900){level=2;fixes.push("文字数が"+s.chars+"字。1枚に詰め込みすぎ。2枚に割るか、話す内容をノートへ移す");}
+  else if(s.chars>550){level=Math.max(level,1);fixes.push("文字数が"+s.chars+"字。読む前に諦められる量に近い");}
+  if(s.longestPara>160){level=Math.max(level,1);fixes.push("最長段落が"+s.longestPara+"字。箇条書きに割ると目で追える");}
+  if(s.pics>=2 && s.tables===0 && s.charts===0){level=Math.max(level,1);fixes.push("画像が"+s.pics+"枚で表もグラフも実体なし。グラフや表を画像で貼っているなら、数字が編集できないし拡大でぼやける");}
+  if(s.minPt===null && s.chars>0){fixes.push("フォントサイズがXMLに無い文字だけ。レイアウト継承の実サイズは未確認");}
+  return {level, fixes};
+}
+if(typeof module!=="undefined") module.exports={slideStats,rate};
+/* ---- UI ---- */
+if(typeof document!=="undefined"){
+let current=[];
+function render(){
+  const th=Number(document.getElementById("th").value);
+  document.getElementById("thVal").textContent=th;
+  const list=document.getElementById("list"), sum=document.getElementById("summary");
+  if(!current.length){list.innerHTML="";sum.style.display="none";return;}
+  const rated=current.map(s=>({...s,...rate(s,th)}));
+  const counts=[0,0,0]; rated.forEach(r=>counts[r.level]++);
+  const score=Math.round(100*(counts[0]+counts[1]*0.5)/rated.length);
+  sum.style.display="block";
+  sum.innerHTML='<div class="score">'+score+'<small style="font-size:16px;color:var(--sub)"> / 100</small></div>'+
+    '<div class="counts"><span><i class="dot g"></i>読める '+counts[0]+'枚</span>'+
+    '<span><i class="dot y"></i>厳しい '+counts[1]+'枚</span>'+
+    '<span><i class="dot r"></i>読めない '+counts[2]+'枚</span>'+
+    '<span>全'+rated.length+'枚</span></div>';
+  const names=["読める","厳しい","読めない"], cls=["green","yellow","red"];
+  list.innerHTML=rated.map((r,i)=>
+    '<article class="card '+cls[r.level]+'" data-i="'+i+'"><h3><span>'+(i+1)+'. '+escapeHtml(r.title||"(タイトルなし)")+'</span><span>'+names[r.level]+'</span></h3>'+
+    '<div class="meta">下限未満 '+(r.belowShare??"—")+'% ／ 最小 '+(r.minPt??"—")+'pt ／ 中央 '+(r.medianPt??"—")+'pt ／ '+r.chars+'字 ／ 画像'+r.pics+'枚 ／ 表'+r.tables+' ／ グラフ'+r.charts+'</div>'+
+    '<div class="bar"><i style="width:'+Math.min(100,r.chars/9)+'%"></i></div>'+
+    '<div class="fixes">'+(r.fixes.length?r.fixes.map(f=>"・"+escapeHtml(f)).join("<br>"):"直すところなし。")+'</div></article>'
+  ).join("");
+  list.querySelectorAll(".card").forEach(c=>c.onclick=()=>c.classList.toggle("open"));
+}
+function escapeHtml(s){return s.replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+async function loadFile(file){
+  const err=document.getElementById("err"); err.textContent="";
+  try{
+    const zip=await JSZip.loadAsync(file);
+    const names=Object.keys(zip.files)
+      .filter(n=>/^ppt\/slides\/slide\d+\.xml$/.test(n))
+      .sort((a,b)=>Number(a.match(/(\d+)/)[1])-Number(b.match(/(\d+)/)[1]));
+    if(!names.length) throw new Error("スライドが見つからない。pptxか確認して");
+    current=[];
+    for(const n of names) current.push(slideStats(await zip.file(n).async("string")));
+    render();
+  }catch(e){ err.textContent="読めなかった: "+e.message; }
+}
+const drop=document.getElementById("drop"), file=document.getElementById("file");
+drop.onclick=()=>file.click();
+file.onchange=()=>file.files[0]&&loadFile(file.files[0]);
+["dragover","dragleave","drop"].forEach(ev=>drop.addEventListener(ev,e=>{
+  e.preventDefault(); drop.classList.toggle("over",ev==="dragover");
+  if(ev==="drop"&&e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]);
+}));
+document.getElementById("th").oninput=render;
+document.getElementById("demo").onclick=()=>{
+  current=[
+    {title:"ICT活用と学習成果",chars:120,runs:6,pics:0,tables:0,charts:0,minPt:24,medianPt:32,longestPara:60,sizedRuns:[{pt:32,chars:80},{pt:24,chars:40}]},
+    {title:"アンケート結果",chars:640,runs:40,pics:2,tables:0,charts:0,minPt:10.5,medianPt:14,longestPara:180,sizedRuns:[{pt:14,chars:400},{pt:10.5,chars:120},{pt:28,chars:60}]},
+    {title:"まとめ",chars:980,runs:55,pics:1,tables:1,charts:0,minPt:8.5,medianPt:12,longestPara:240,sizedRuns:[{pt:12,chars:700},{pt:8.5,chars:100},{pt:24,chars:50}]},
+    {title:"結論",chars:90,runs:4,pics:0,tables:0,charts:0,minPt:20,medianPt:28,longestPara:45,sizedRuns:[{pt:28,chars:60},{pt:20,chars:30}]}
+  ]; render();
+};
+}
+</script>
+</body>
+</html>
